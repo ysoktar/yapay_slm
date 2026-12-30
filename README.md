@@ -7,6 +7,7 @@ Data preparation, preprocessing, and tokenization pipeline for training a Small 
 | File | Role |
 |---|---|
 | `datasets_registry.py` | Declarative registry (`DatasetSpec`) of all datasets. Edit this file to add new Hugging Face datasets. |
+| `dataset_utils/config.py` | Central dataset root resolution (`--dest` > `YAPAY_SLM_DATA_DIR` > `local_config.json` > `D:\datasets`). |
 | `dataset_utils/hf.py` | Hugging Face Hub API client (file lists, exact sizes, LFS SHA-256 hashes, glob filtering). |
 | `dataset_utils/transfer.py` | Resumable HTTP Range downloader with inline SHA-256 verification, disk-space guard, and `checksums.sha256` manifest helpers. |
 | `dataset_utils/converters.py` | Pluggable stream converters (`dolma_se_to_parquet`, `jsonl_to_parquet` for `.jsonl`/`.gz`/`.zst` to Zstd Parquet). |
@@ -36,6 +37,23 @@ python download_datasets.py --datasets fineweb_edu_10bt --dry-run
 python download_datasets.py --datasets fineweb_edu_10bt
 python verify_datasets.py --datasets fineweb_edu_10bt
 ```
+
+### Moving Datasets to Another Drive Later
+
+All paths in `checksums.sha256` are relative, so moving the dataset folder to another drive (e.g., `E:\datasets`) does not invalidate verified hashes. Point all scripts to the new location using any of:
+
+```powershell
+# Option 1: Save locally in gitignored local_config.json (persists across sessions)
+python -m dataset_utils.config --set E:\datasets
+
+# Option 2: Environment variable
+$env:YAPAY_SLM_DATA_DIR = "E:\datasets"
+
+# Option 3: One-off CLI override
+python download_datasets.py --dest E:\datasets
+```
+
+Individual datasets can also live on a different drive by setting `root_override="E:\\other_datasets"` on their `DatasetSpec` in `datasets_registry.py`.
 
 ## Dataset Layout (`D:\datasets`)
 

@@ -17,6 +17,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
+from dataset_utils.config import ENV_VAR, resolve_data_dir
 from dataset_utils.converters import CONVERTERS, is_valid_parquet
 from dataset_utils.hf import RemoteFile, list_hf_files
 from dataset_utils.transfer import (
@@ -37,7 +38,8 @@ def download_dataset(
     keep_raw: bool = False,
     verify_sha256: bool = True,
 ) -> None:
-    tmp_root = dest_root / ".tmp" / spec.subdir
+    base_dir = spec.base_dir(dest_root)
+    tmp_root = base_dir / ".tmp" / spec.subdir
     pending: list[RemoteFile] = []
     already_bytes = 0
     total_bytes = sum(f.size for f in files)
@@ -75,7 +77,7 @@ def download_dataset(
     effective_workers = max(1, min(workers, spec.max_workers))
     lock = threading.Lock()
     manifest_lock = threading.Lock()
-    manifest_path = dest_root / "checksums.sha256"
+    manifest_path = base_dir / "checksums.sha256"
     known_hashes = load_manifest(manifest_path)
     desc = f"{spec.name} (dl+parquet)" if converter_fn else spec.name
     pbar = tqdm(
@@ -92,7 +94,7 @@ def download_dataset(
             pbar.update(n)
 
     def worker(rf: RemoteFile) -> str:
-        check_free_space(dest_root, min_free_gb)
+        check_free_space(base_dir, min_free_gb)
         dst = spec.local_path(dest_root, rf.rfilename)
         if converter_fn:
             raw_path = tmp_root / rf.rfilename
@@ -129,7 +131,7 @@ def download_dataset(
 
     if errors:
         raise RuntimeError(f"{spec.name} finished with {len(errors)} error(s). Re-run to resume.")
-    print(f"[{spec.name}] Complete. Saved in {dest_root / spec.subdir}")
+    print(f"[{spec.name}] Complete. Saved in {base_dir / spec.subdir}")
 
 
 def print_registry() -> None:
@@ -153,8 +155,8 @@ def main() -> int:
     parser.add_argument(
         "--dest",
         type=Path,
-        default=Path(r"D:\datasets"),
-        help=r"Destination root folder (default: D:\datasets). Never writes to C:\.",
+        default=None,
+        help=f"Destination root folder (overrides {ENV_VAR}, local_config.json, and default D:\\datasets).",
     )
     parser.add_argument(
         "--datasets",
@@ -212,13 +214,13 @@ def main() -> int:
     specs = resolve_specs(args.datasets)
     subsets = {s.strip() for s in args.subsets.split(",") if s.strip()} or None
 
-    dest_root: Path = args.dest
+    dest_root, dest_source = resolve_data_dir(args.dest)
     dest_root.mkdir(parents=True, exist_ok=True)
     free_gib = shutil.disk_usage(dest_root).free / (1024**3)
 
     plan: list[tuple[DatasetSpec, list[RemoteFile]]] = []
     total_gb = 0.0
-    print(f"Destination : {dest_root} ({free_gib:.2f} GiB free)")
+    print(f"Destination : {dest_root} [{dest_source}] ({free_gib:.2f} GiB free)")
     for spec in specs:
         all_files = list_hf_files(spec.repo_id)
         files = spec.select_files(all_files, subsets=subsets, limit=args.limit)

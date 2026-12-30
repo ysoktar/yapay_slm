@@ -21,6 +21,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
+from dataset_utils.config import ENV_VAR, resolve_data_dir
 from dataset_utils.hf import RemoteFile, list_hf_files
 from dataset_utils.transfer import append_manifest, load_manifest, sha256_file
 from datasets_registry import DatasetSpec, resolve_specs
@@ -133,7 +134,7 @@ def verify_dataset(
                     failures.append(msg)
                     tqdm.write(f"[FAIL] {msg}")
                     if delete_corrupt:
-                        p = dest_root / key
+                        p = spec.base_dir(dest_root) / key
                         if p.exists():
                             p.unlink()
                             tqdm.write(f"  -> deleted corrupt file: {p}")
@@ -159,7 +160,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Verify SHA-256 hashes and Parquet integrity for registered datasets."
     )
-    parser.add_argument("--dest", type=Path, default=Path(r"D:\datasets"))
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=None,
+        help=f"Dataset root folder (overrides {ENV_VAR}, local_config.json, and default D:\\datasets).",
+    )
     parser.add_argument(
         "--datasets",
         "--only",
@@ -197,22 +203,28 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    dest_root, dest_source = resolve_data_dir(args.dest)
     specs = resolve_specs(args.datasets)
     subsets = {s.strip() for s in args.subsets.split(",") if s.strip()} or None
-    manifest_path = args.dest / "checksums.sha256"
-    cached = {} if args.no_resume else load_manifest(manifest_path)
+    print(f"Dataset root: {dest_root} [{dest_source}]")
 
     all_fails: list[str] = []
     summary_rows: list[tuple[str, int, int, int]] = []
     total_files = 0
+    manifests_used: list[Path] = []
 
     for spec in specs:
+        base_dir = spec.base_dir(dest_root)
+        manifest_path = base_dir / "checksums.sha256"
+        if manifest_path not in manifests_used:
+            manifests_used.append(manifest_path)
+        cached = {} if args.no_resume else load_manifest(manifest_path)
         files = spec.select_files(list_hf_files(spec.repo_id), subsets=subsets)
         total_files += len(files)
         passed, fails, rows = verify_dataset(
             spec=spec,
             files=files,
-            dest_root=args.dest,
+            dest_root=dest_root,
             workers=args.workers,
             fast=args.fast,
             delete_corrupt=args.delete_corrupt,
@@ -235,7 +247,8 @@ def main() -> int:
     if args.fast:
         print(f"ALL {total_files} FILES PASSED FAST VERIFICATION.")
     else:
-        print(f"ALL {total_files} FILES VERIFIED 100% INTACT. Manifest: {manifest_path}")
+        manifest_list = ", ".join(str(m) for m in manifests_used)
+        print(f"ALL {total_files} FILES VERIFIED 100% INTACT. Manifest: {manifest_list}")
     return 0
 
 

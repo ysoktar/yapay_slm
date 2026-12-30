@@ -31,6 +31,10 @@ class DatasetSpec:
     keep_relpath: bool = True
     default_enabled: bool = True
     expected_rows: int | None = None
+    root_override: str | None = None
+
+    def base_dir(self, dest_root: Path) -> Path:
+        return Path(self.root_override) if self.root_override else dest_root
 
     def select_files(
         self,
@@ -65,7 +69,7 @@ class DatasetSpec:
         return rel
 
     def local_path(self, dest_root: Path, rfilename: str) -> Path:
-        return dest_root / self.subdir / self.local_relpath(rfilename)
+        return self.base_dir(dest_root) / self.subdir / self.local_relpath(rfilename)
 
     def manifest_key(self, rfilename: str) -> str:
         return f"{self.subdir}/{self.local_relpath(rfilename)}".replace("\\", "/")
