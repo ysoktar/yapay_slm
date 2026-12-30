@@ -6,8 +6,36 @@ Data preparation, preprocessing, and tokenization pipeline for training a Small 
 
 | File | Role |
 |---|---|
-| `download_datasets.py` | Resumable downloader for `HuggingFaceFW/finewiki` (Parquet) and `common-pile/stackexchange_filtered` (stream-converted to Zstd Parquet). Writes only to `D:\datasets`. |
-| `verify_datasets.py` | Checks exact byte sizes, Hugging Face LFS SHA-256 hashes, Parquet footers, and row counts. Uses sequential I/O (`--workers 1`) by default to avoid seek thrashing on the external HDD. |
+| `datasets_registry.py` | Declarative registry (`DatasetSpec`) of all datasets. Edit this file to add new Hugging Face datasets. |
+| `dataset_utils/hf.py` | Hugging Face Hub API client (file lists, exact sizes, LFS SHA-256 hashes, glob filtering). |
+| `dataset_utils/transfer.py` | Resumable HTTP Range downloader with inline SHA-256 verification, disk-space guard, and `checksums.sha256` manifest helpers. |
+| `dataset_utils/converters.py` | Pluggable stream converters (`dolma_se_to_parquet`, `jsonl_to_parquet` for `.jsonl`/`.gz`/`.zst` to Zstd Parquet). |
+| `download_datasets.py` | CLI to list, dry-run, download, and convert any registered dataset onto `D:\datasets`. |
+| `verify_datasets.py` | CLI to verify registered datasets. Files already recorded in `D:\datasets\checksums.sha256` are skipped immediately without re-reading the HDD. |
+
+### Adding a New Dataset
+
+Add one `DatasetSpec` entry to `DATASET_LIST` in `datasets_registry.py`:
+
+```python
+DatasetSpec(
+    name="fineweb_edu_10bt",
+    repo_id="HuggingFaceFW/fineweb-edu",
+    subdir="fineweb_edu_10bt",
+    description="FineWeb-Edu 10BT sample (Parquet)",
+    include_globs=("sample/10BT/*.parquet",),
+    verify_mode="hf_sha256",
+    default_enabled=False,
+)
+```
+
+For compressed JSONL repos (`.jsonl.gz`, `.jsonl.zst`, `.json.gz`), set `converter="jsonl_to_parquet"` and `verify_mode="parquet_decompress"`. Then run:
+
+```powershell
+python download_datasets.py --datasets fineweb_edu_10bt --dry-run
+python download_datasets.py --datasets fineweb_edu_10bt
+python verify_datasets.py --datasets fineweb_edu_10bt
+```
 
 ## Dataset Layout (`D:\datasets`)
 
@@ -19,14 +47,16 @@ Keep all datasets, temp files, and tokenized shards on `D:\` to avoid filling `C
 - Additional local corpus files on `D:\` (books, PDFs, language texts).
 
 ```powershell
+# List registered datasets
+python download_datasets.py --list
+
 # Download or resume datasets (optional: set $env:HF_TOKEN="hf_..." for higher HF rate limits)
 python download_datasets.py
+python download_datasets.py --datasets finewiki --subsets en,tr
 
-# Quick integrity check (sizes, Parquet footers, row counts; ~35s)
-python verify_datasets.py --fast
-
-# Full byte-level SHA-256 + row-group decompression check (resumable via D:\datasets\checksums.sha256)
+# Verify datasets (skips files already recorded in D:\datasets\checksums.sha256)
 python verify_datasets.py
+python verify_datasets.py --datasets finewiki --no-resume
 ```
 
 ---
@@ -110,7 +140,8 @@ Before tokenizing the full corpus, measure on held-out text per language and on 
 - [x] Download `common-pile/stackexchange_filtered` (44 shards) and convert to Zstd Parquet on `D:\datasets`
 - [x] Download `HuggingFaceFW/finewiki` (404 shards, all 325 languages) to `D:\datasets`
 - [x] Run fast integrity check (`verify_datasets.py --fast`)
-- [ ] Run full byte-level SHA-256 check (`verify_datasets.py`)
+- [x] Run full byte-level SHA-256 check (`verify_datasets.py`: 448/448 files verified)
+- [x] Modularize downloader and verifier (`datasets_registry.py`, `dataset_utils/`)
 - [ ] Implement `preprocess.py` (schema unification, normalization, filtering, deduplication)
 - [ ] Implement `train_tokenizer.py` (stratified sample, Byte-level BPE training, fertility eval)
 - [ ] Implement `tokenize_corpus.py` (parallel streaming tokenization into packed `uint16` `.bin` shards)
