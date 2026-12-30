@@ -442,7 +442,7 @@ def main() -> int:
         "--only",
         choices=["all", "stackexchange", "finewiki"],
         default="all",
-        help="Which dataset(s) to download (default: all — StackExchange first, then FineWiki).",
+        help="Which dataset(s) to download (default: all: StackExchange first, then FineWiki).",
     )
     parser.add_argument(
         "--langs",

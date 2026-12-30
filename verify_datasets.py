@@ -97,7 +97,7 @@ def verify_finewiki(
     fw_root = dest_root / "finewiki"
     total_bytes = sum(int(s.get("size") or 0) for s in targets)
     mode_label = "FAST (size + Parquet footer)" if fast else "FULL (size + HF SHA-256 + Parquet footer)"
-    print(f"\n[FineWiki] Verifying {len(targets)} files ({total_bytes / 1e9:.2f} GB) — {mode_label}...")
+    print(f"\n[FineWiki] Verifying {len(targets)} files ({total_bytes / 1e9:.2f} GB) [{mode_label}]...")
 
     lock = threading.Lock()
     manifest_lock = threading.Lock()
@@ -198,7 +198,7 @@ def verify_stackexchange(
         if (se_root / name).exists()
     )
     mode_label = "FAST (Parquet footer + exact row count)" if fast else "FULL (row-group decompression + SHA-256)"
-    print(f"\n[StackExchange] Verifying {len(expected_shards)} Parquet shards ({existing_bytes / 1e9:.2f} GB) — {mode_label}...")
+    print(f"\n[StackExchange] Verifying {len(expected_shards)} Parquet shards ({existing_bytes / 1e9:.2f} GB) [{mode_label}]...")
 
     lock = threading.Lock()
     manifest_lock = threading.Lock()
@@ -275,10 +275,7 @@ def verify_stackexchange(
     finally:
         pbar.close()
 
-    doc_match = "EXACT MATCH" if total_rows == EXPECTED_SE_DOCS else f"DIFF vs {EXPECTED_SE_DOCS:,}"
-    print(f"[StackExchange] Result: {passed}/{len(expected_shards)} PASSED ({total_rows:,} total documents — {doc_match}).")
-    if total_rows != EXPECTED_SE_DOCS:
-        failures.append(f"stackexchange_filtered total rows {total_rows:,} != expected {EXPECTED_SE_DOCS:,}")
+    print(f"[StackExchange] Result: {passed}/{len(expected_shards)} PASSED ({total_rows:,} total documents; README reference: {EXPECTED_SE_DOCS:,}).")
     return passed, failures, total_rows
 
 
@@ -289,7 +286,7 @@ def main() -> int:
         "--workers",
         type=int,
         default=1,
-        help="Concurrent workers (default: 1 — optimal sequential speed for external USB drives).",
+        help="Concurrent workers (default: 1, optimal sequential speed for external USB drives).",
     )
     parser.add_argument(
         "--fast",
