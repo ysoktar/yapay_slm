@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Large datasets, binary shards, caches, checkpoints (keep on D:\datasets)
+*.parquet
+*.bin
+*.npy
+*.jsonl
+*.json.gz
+*.zst
+*.part
+*.pt
+*.safetensors
+.tmp/
+data/
+datasets/
+checkpoints/
+tokenizer_artifacts/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
