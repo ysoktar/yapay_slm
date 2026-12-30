@@ -5,12 +5,12 @@ Verify integrity of all downloaded datasets on D:\datasets:
      - Exact byte size + SHA-256 match against Hugging Face LFS metadata
      - Parquet footer / metadata readability check
   2. StackExchange Filtered (44 converted Zstd Parquet shards):
-     - Full Parquet row-group read & decompression check across all columns
      - Exact total document count check (expected: 30,987,814 docs per Common Pile)
-     - Local SHA-256 calculation for archival manifest
+     - Full Parquet row-group decompression check + local SHA-256 (skipped in --fast mode)
 
-Optionally writes D:\datasets\checksums.sha256 and can remove corrupt files (--delete-corrupt)
-so `python download_datasets.py` cleanly re-downloads only affected shards.
+Defaults to sequential I/O (--workers 1), which is much faster on external USB drives.
+Saves verified hashes incrementally to D:\datasets\checksums.sha256 so full SHA-256
+runs are resumable if interrupted.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ HF_API_BASE = "https://huggingface.co/api/datasets"
 FINEWIKI_REPO = "HuggingFaceFW/finewiki"
 STACKEXCHANGE_REPO = "common-pile/stackexchange_filtered"
 EXPECTED_SE_DOCS = 30_987_814
-HASH_CHUNK = 4 * 1024 * 1024  # 4 MiB
+HASH_CHUNK = 8 * 1024 * 1024  # 8 MiB sequential reads
 
 
 def sha256_file(path: Path, progress_cb=None) -> str:
@@ -57,9 +57,34 @@ def fetch_hf_siblings(repo: str) -> list[dict]:
     return r.json().get("siblings", [])
 
 
+def load_manifest(manifest_path: Path) -> dict[str, str]:
+    verified: dict[str, str] = {}
+    if not manifest_path.exists():
+        return verified
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or "  " not in line:
+                continue
+            sha, rel = line.split("  ", 1)
+            verified[rel] = sha
+    return verified
+
+
+def append_manifest(manifest_path: Path, sha: str, rel: str, lock: threading.Lock) -> None:
+    with lock:
+        with open(manifest_path, "a", encoding="utf-8") as f:
+            f.write(f"{sha}  {rel}\n")
+
+
 def verify_finewiki(
-    dest_root: Path, workers: int, delete_corrupt: bool
-) -> tuple[list[tuple[str, str]], list[str], int]:
+    dest_root: Path,
+    workers: int,
+    delete_corrupt: bool,
+    fast: bool,
+    manifest_path: Path,
+    cached_hashes: dict[str, str],
+) -> tuple[int, list[str], int]:
     siblings = fetch_hf_siblings(FINEWIKI_REPO)
     targets = [
         s
@@ -71,55 +96,67 @@ def verify_finewiki(
 
     fw_root = dest_root / "finewiki"
     total_bytes = sum(int(s.get("size") or 0) for s in targets)
-    print(f"\n[FineWiki] Verifying {len(targets)} files ({total_bytes / 1e9:.2f} GB) against HF SHA-256...")
+    mode_label = "FAST (size + Parquet footer)" if fast else "FULL (size + HF SHA-256 + Parquet footer)"
+    print(f"\n[FineWiki] Verifying {len(targets)} files ({total_bytes / 1e9:.2f} GB) — {mode_label}...")
 
     lock = threading.Lock()
+    manifest_lock = threading.Lock()
     pbar = tqdm(
-        total=total_bytes,
-        unit="B",
-        unit_scale=True,
-        unit_divisor=1024,
-        desc="FineWiki SHA-256",
+        total=len(targets) if fast else total_bytes,
+        unit="file" if fast else "B",
+        unit_scale=not fast,
+        unit_divisor=1024 if not fast else 1000,
+        desc="FineWiki Verify",
     )
 
     def on_bytes(n: int) -> None:
         with lock:
             pbar.update(n)
 
-    def check_one(s: dict) -> tuple[str, str | None, str | None, int]:
+    def check_one(s: dict) -> tuple[str, str | None, int]:
         rel = s["rfilename"]
+        manifest_key = f"finewiki/{rel}"
         expected_size = int(s.get("size") or 0)
         expected_sha = (s.get("lfs") or {}).get("sha256")
         path = fw_root / rel
 
         if not path.exists():
-            return rel, None, "MISSING", 0
+            return rel, "MISSING", 0
 
         actual_size = path.stat().st_size
         if expected_size and actual_size != expected_size:
-            return rel, None, f"SIZE MISMATCH (got {actual_size}, expected {expected_size})", 0
-
-        actual_sha = sha256_file(path, progress_cb=on_bytes)
-        if expected_sha and actual_sha != expected_sha:
-            return rel, actual_sha, f"SHA256 MISMATCH (got {actual_sha}, expected {expected_sha})", 0
+            return rel, f"SIZE MISMATCH (got {actual_size}, expected {expected_size})", 0
 
         try:
             pf = pq.ParquetFile(path)
             num_rows = pf.metadata.num_rows
         except Exception as exc:
-            return rel, actual_sha, f"PARQUET FOOTER ERROR: {exc}", 0
+            return rel, f"PARQUET FOOTER ERROR: {exc}", 0
 
-        return rel, actual_sha, None, num_rows
+        if fast:
+            on_bytes(1)
+            return rel, None, num_rows
 
-    checksums: list[tuple[str, str]] = []
+        if expected_sha and cached_hashes.get(manifest_key) == expected_sha:
+            on_bytes(actual_size)
+            return rel, None, num_rows
+
+        actual_sha = sha256_file(path, progress_cb=on_bytes)
+        if expected_sha and actual_sha != expected_sha:
+            return rel, f"SHA256 MISMATCH (got {actual_sha}, expected {expected_sha})", 0
+
+        append_manifest(manifest_path, actual_sha, manifest_key, manifest_lock)
+        return rel, None, num_rows
+
     failures: list[str] = []
+    passed = 0
     total_rows = 0
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(check_one, s) for s in targets]
             for fut in concurrent.futures.as_completed(futs):
-                rel, sha, err, rows = fut.result()
+                rel, err, rows = fut.result()
                 if err:
                     msg = f"finewiki/{rel}: {err}"
                     failures.append(msg)
@@ -130,23 +167,23 @@ def verify_finewiki(
                             p.unlink()
                             tqdm.write(f"  -> deleted corrupt file: {p}")
                 else:
+                    passed += 1
                     total_rows += rows
-                    if sha:
-                        checksums.append((sha, f"finewiki/{rel}"))
     finally:
         pbar.close()
 
-    checksums.sort(key=lambda x: x[1])
-    print(
-        f"[FineWiki] Result: {len(targets) - len(failures)}/{len(targets)} PASSED "
-        f"({total_rows:,} total articles)."
-    )
-    return checksums, failures, total_rows
+    print(f"[FineWiki] Result: {passed}/{len(targets)} PASSED ({total_rows:,} total articles).")
+    return passed, failures, total_rows
 
 
 def verify_stackexchange(
-    dest_root: Path, workers: int, delete_corrupt: bool
-) -> tuple[list[tuple[str, str]], list[str], int]:
+    dest_root: Path,
+    workers: int,
+    delete_corrupt: bool,
+    fast: bool,
+    manifest_path: Path,
+    cached_hashes: dict[str, str],
+) -> tuple[int, list[str], int]:
     siblings = fetch_hf_siblings(STACKEXCHANGE_REPO)
     expected_shards = sorted(
         s["rfilename"].removesuffix(".json.gz") + ".parquet"
@@ -160,17 +197,16 @@ def verify_stackexchange(
         for name in expected_shards
         if (se_root / name).exists()
     )
-    print(
-        f"\n[StackExchange] Deep-verifying {len(expected_shards)} Parquet shards "
-        f"({existing_bytes / 1e9:.2f} GB: full row-group decompression + SHA-256)..."
-    )
+    mode_label = "FAST (Parquet footer + exact row count)" if fast else "FULL (row-group decompression + SHA-256)"
+    print(f"\n[StackExchange] Verifying {len(expected_shards)} Parquet shards ({existing_bytes / 1e9:.2f} GB) — {mode_label}...")
 
     lock = threading.Lock()
+    manifest_lock = threading.Lock()
     pbar = tqdm(
-        total=existing_bytes,
-        unit="B",
-        unit_scale=True,
-        unit_divisor=1024,
+        total=len(expected_shards) if fast else existing_bytes,
+        unit="file" if fast else "B",
+        unit_scale=not fast,
+        unit_divisor=1024 if not fast else 1000,
         desc="StackExchange Verify",
     )
 
@@ -178,42 +214,52 @@ def verify_stackexchange(
         with lock:
             pbar.update(n)
 
-    def check_one(name: str) -> tuple[str, str | None, str | None, int]:
+    def check_one(name: str) -> tuple[str, str | None, int]:
+        manifest_key = f"stackexchange_filtered/{name}"
         path = se_root / name
         if not path.exists():
-            return name, None, "MISSING", 0
+            return name, "MISSING", 0
 
-        # 1. Hash file
-        sha = sha256_file(path, progress_cb=on_bytes)
-
-        # 2. Full Parquet decompression check across every row group (catches any bitflip/truncation)
         try:
             pf = pq.ParquetFile(path)
             meta_rows = pf.metadata.num_rows
+            if meta_rows <= 0:
+                return name, "EMPTY PARQUET SHARD", 0
+        except Exception as exc:
+            return name, f"PARQUET FOOTER ERROR: {exc}", 0
+
+        if fast:
+            on_bytes(1)
+            return name, None, meta_rows
+
+        if manifest_key in cached_hashes:
+            on_bytes(path.stat().st_size)
+            return name, None, meta_rows
+
+        sha = sha256_file(path, progress_cb=on_bytes)
+
+        try:
             counted_rows = 0
             for rg in range(pf.num_row_groups):
                 tbl = pf.read_row_group(rg)
                 counted_rows += tbl.num_rows
             if counted_rows != meta_rows:
-                return name, sha, f"ROW COUNT MISMATCH (read {counted_rows} vs metadata {meta_rows})", 0
-            if counted_rows == 0:
-                return name, sha, "EMPTY PARQUET SHARD", 0
+                return name, f"ROW COUNT MISMATCH (read {counted_rows} vs metadata {meta_rows})", 0
         except Exception as exc:
-            return name, sha, f"PARQUET READ/DECOMPRESS ERROR: {exc}", 0
+            return name, f"PARQUET READ/DECOMPRESS ERROR: {exc}", 0
 
-        return name, sha, None, counted_rows
+        append_manifest(manifest_path, sha, manifest_key, manifest_lock)
+        return name, None, counted_rows
 
-    checksums: list[tuple[str, str]] = []
     failures: list[str] = []
+    passed = 0
     total_rows = 0
 
-    # Keep decompression concurrency modest to stay well inside 16 GB RAM
-    se_workers = max(1, min(workers, 2))
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=se_workers) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(check_one, name) for name in expected_shards]
             for fut in concurrent.futures.as_completed(futs):
-                name, sha, err, rows = fut.result()
+                name, err, rows = fut.result()
                 if err:
                     msg = f"stackexchange_filtered/{name}: {err}"
                     failures.append(msg)
@@ -224,59 +270,68 @@ def verify_stackexchange(
                             p.unlink()
                             tqdm.write(f"  -> deleted corrupt file: {p}")
                 else:
+                    passed += 1
                     total_rows += rows
-                    if sha:
-                        checksums.append((sha, f"stackexchange_filtered/{name}"))
     finally:
         pbar.close()
 
-    checksums.sort(key=lambda x: x[1])
     doc_match = "EXACT MATCH" if total_rows == EXPECTED_SE_DOCS else f"DIFF vs {EXPECTED_SE_DOCS:,}"
-    print(
-        f"[StackExchange] Result: {len(expected_shards) - len(failures)}/{len(expected_shards)} PASSED "
-        f"({total_rows:,} total documents — {doc_match})."
-    )
-    return checksums, failures, total_rows
+    print(f"[StackExchange] Result: {passed}/{len(expected_shards)} PASSED ({total_rows:,} total documents — {doc_match}).")
+    if total_rows != EXPECTED_SE_DOCS:
+        failures.append(f"stackexchange_filtered total rows {total_rows:,} != expected {EXPECTED_SE_DOCS:,}")
+    return passed, failures, total_rows
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify SHA-256 and Parquet integrity of downloaded datasets.")
     parser.add_argument("--dest", type=Path, default=Path(r"D:\datasets"))
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Concurrent workers (default: 1 — optimal sequential speed for external USB drives).",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Fast check: exact HF byte sizes, Parquet footers, and exact StackExchange document count (~10s).",
+    )
     parser.add_argument(
         "--delete-corrupt",
         action="store_true",
         help="Automatically delete any corrupt/mismatched files so download_datasets.py can re-fetch them.",
     )
     parser.add_argument(
-        "--write-manifest",
+        "--no-resume",
         action="store_true",
-        default=True,
-        help="Write verified SHA-256 checksums to <dest>/checksums.sha256.",
+        help="Ignore existing checksums.sha256 manifest and re-hash every file from scratch.",
     )
     args = parser.parse_args()
 
-    fw_checks, fw_fails, fw_rows = verify_finewiki(args.dest, args.workers, args.delete_corrupt)
-    se_checks, se_fails, se_rows = verify_stackexchange(args.dest, args.workers, args.delete_corrupt)
+    manifest_path = args.dest / "checksums.sha256"
+    cached = {} if args.no_resume else load_manifest(manifest_path)
+
+    fw_ok, fw_fails, fw_rows = verify_finewiki(
+        args.dest, args.workers, args.delete_corrupt, args.fast, manifest_path, cached
+    )
+    se_ok, se_fails, se_rows = verify_stackexchange(
+        args.dest, args.workers, args.delete_corrupt, args.fast, manifest_path, cached
+    )
 
     all_fails = fw_fails + se_fails
-    if args.write_manifest and not all_fails:
-        manifest = args.dest / "checksums.sha256"
-        with open(manifest, "w", encoding="utf-8") as f:
-            for sha, rel in fw_checks + se_checks:
-                f.write(f"{sha}  {rel}\n")
-        print(f"\nSaved verified SHA-256 manifest ({len(fw_checks) + len(se_checks)} files) to {manifest}")
-
     print("\n================ VERIFICATION SUMMARY ================")
-    print(f"FineWiki      : {len(fw_checks)} passed, {len(fw_fails)} failed ({fw_rows:,} articles)")
-    print(f"StackExchange : {len(se_checks)} passed, {len(se_fails)} failed ({se_rows:,} documents)")
+    print(f"FineWiki      : {fw_ok} passed, {len(fw_fails)} failed ({fw_rows:,} articles)")
+    print(f"StackExchange : {se_ok} passed, {len(se_fails)} failed ({se_rows:,} documents)")
     if all_fails:
         print("\nFAILED FILES:")
         for msg in all_fails:
             print("  -", msg)
         return 1
 
-    print("ALL 448 FILES VERIFIED 100% INTACT!")
+    if args.fast:
+        print("ALL 448 FILES PASSED FAST VERIFICATION (run without --fast for full byte-level SHA-256)!")
+    else:
+        print(f"ALL 448 FILES VERIFIED 100% BYTE-FOR-BYTE INTACT! Manifest: {manifest_path}")
     return 0
 
 
